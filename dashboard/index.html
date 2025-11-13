@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Smith–Waterman — Serial vs Parallel (Pro Dashboard)</title>
+
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Smith–Waterman</h1>
+        <p class="muted">Serial vs Parallel — performance & accuracy</p>
+      </div>
+
+      <div class="controls">
+        <label class="filebtn">
+          <input id="fileInput" type="file" accept=".csv" />
+          <span>Upload CSV</span>
+        </label>
+        <button id="btnLoad" class="btn primary">Load results_sw.csv</button>
+        <button id="btnDownload" class="btn">Download CSV</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="summary-cards" id="cards">
+        <div class="card">No data loaded yet.</div>
+      </section>
+
+      <section class="insights" id="insightArea"></section>
+
+      <section class="grid">
+        <div class="panel">
+          <h3>Execution time (s) — lower is better</h3>
+          <div class="chart-wrap"><canvas id="chartTime" class="chart"></canvas></div>
+        </div>
+
+        <div class="panel">
+          <h3>Throughput (MB/s)</h3>
+          <div class="chart-wrap"><canvas id="chartThroughput" class="chart"></canvas></div>
+        </div>
+
+        <div class="panel">
+          <h3>Speedup (serial baseline = 1)</h3>
+          <div class="chart-wrap"><canvas id="chartSpeedup" class="chart"></canvas></div>
+        </div>
+
+        <div class="panel">
+          <h3>Accuracy (fraction aligned)</h3>
+          <div class="chart-wrap"><canvas id="chartAccuracy" class="chart"></canvas></div>
+        </div>
+      </section>
+
+      <section class="table-panel">
+        <h3>Raw results</h3>
+        <div class="table-wrap" id="tableWrap">No CSV loaded.</div>
+      </section>
+    </main>
+
+    <footer>
+      <small>2025 </small>
+    </footer>
+  </div>
+
+<script>
+/* ---------- Utilities ---------- */
+function safeNum(v){
+  if (v === undefined || v === null || v === '') return NaN;
+  const s = String(v).trim().replace(/[, ]+/g,'').replace(/[^0-9eE+.\-]/g,'');
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+function fmt(n,d=3){ return Number.isFinite(n) ? n.toFixed(d) : '—'; }
+
+/* ---------- Robust CSV parser ---------- */
+function parseCSV(text){
+  if(!text) return [];
+  text = text.replace(/^\uFEFF/, '');
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  if(lines.length === 0) return [];
+
+  function parseLine(line){
+    const out = []; let cur = '', inQ = false;
+    for(let i=0;i<line.length;i++){
+      const ch = line[i];
+      if(ch === '"'){
+        if(inQ && line[i+1] === '"'){ cur += '"'; i++; continue; }
+        inQ = !inQ; continue;
+      }
+      if(ch === ',' && !inQ){ out.push(cur); cur=''; continue; }
+      cur += ch;
+    }
+    out.push(cur);
+    return out.map(s => s.trim());
+  }
+
+  const hdrRaw = parseLine(lines[0]);
+  const header = hdrRaw.map(h => String(h||'').toLowerCase()
+                          .replace(/[^a-z0-9]+/g,'_')
+                          .replace(/^_+|_+$/g,'')
+                          .replace(/_+/g,'_'));
+
+  const rows = [];
+  for(let r=1;r<lines.length;r++){
+    const cells = parseLine(lines[r]);
+    while(cells.length < header.length) cells.push('');
+    const obj = {};
+    for(let c=0;c<header.length;c++) obj[header[c]] = cells[c] ?? '';
+    rows.push(obj);
+  }
+  return rows;
+}
+
+/* ---------- DOM ---------- */
+const btnLoad = document.getElementById('btnLoad');
+const fileInput = document.getElementById('fileInput');
+const btnDownload = document.getElementById('btnDownload');
+const tableWrap = document.getElementById('tableWrap');
+const cardsArea = document.getElementById('cards');
+const insightArea = document.getElementById('insightArea');
+
+let charts = [];
+let currentCSVText = null;
+
+function resetCanvasSize(canvas, heightPx = 220){
+  canvas.removeAttribute('width');
+  canvas.removeAttribute('height');
+  canvas.style.width = '100%';
+  canvas.style.height = `${heightPx}px`;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0,0,canvas.width, canvas.height);
+}
+function makeLine(canvasId, labels, data, label, opts = {}){
+  const canvas = document.getElementById(canvasId);
+  resetCanvasSize(canvas, opts.height || 220);
+  if(canvas._chart) try{ canvas._chart.destroy(); }catch(e){}
+  const ctx = canvas.getContext('2d');
+  const cfg = {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [{
+        label,
+        data,
+        borderColor: opts.color || '#2563eb',
+        backgroundColor: opts.bg || 'rgba(37,99,235,0.08)',
+        tension: 0.22,
+        pointRadius: 5,
+        pointHoverRadius: 7,
+        fill: true
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { display: true }, tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${fmt(ctx.parsed.y,4)}` } } },
+      scales: {
+        x: { title: { display: true, text: 'Threads' } },
+        y: { title: { display: true, text: opts.unit || '' }, beginAtZero: true }
+      }
+    }
+  };
+  canvas._chart = new Chart(ctx, cfg);
+  return canvas._chart;
+}
+
+/* ---------- Main render & robust column detection ---------- */
+function analyzeAndRenderRows(rows){
+  if(!rows || rows.length === 0){
+    cardsArea.innerHTML = '<div class="card error">CSV parsed but contains no rows</div>';
+    tableWrap.innerHTML = '';
+    return;
+  }
+
+  const keys = Object.keys(rows[0] || {});
+  function findKey(possibleList, exclude=null){
+    const normList = possibleList.map(p => String(p).toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,''));
+    for(const k of keys){
+      if(exclude && k === exclude) continue;
+      for(const p of normList) if(k.includes(p)) return k;
+    }
+    return null;
+  }
+
+  // primary detection
+  let kThreads = findKey(['threads','thread','t']) || keys[0];
+  let kTime = findKey(['time','time_s','seconds','s']) || keys.find(k=>k.includes('time')) || keys[1];
+
+  // if detection accidentally returned same key for time & threads, pick alternative:
+  if(kTime === kThreads){
+    // try other obvious candidates (exact match with 'time' variants)
+    const alt = findKey(['time','time_s','seconds','duration','elapsed'], kThreads);
+    if(alt && alt !== kThreads) kTime = alt;
+    else {
+      // fallback: find a numeric column that's not threads and looks like time (values larger than 1 and not powers-of-two)
+      const numericKeys = keys.filter(k => rows.some(r => Number.isFinite(safeNum(r[k]))));
+      // prefer the numeric column with highest average value (likely time)
+      let bestK = null, bestAvg = -Infinity;
+      numericKeys.forEach(k => {
+        if(k === kThreads) return;
+        const vals = rows.map(r => safeNum(r[k])).filter(Number.isFinite);
+        if(vals.length === 0) return;
+        const avg = vals.reduce((a,b)=>a+b,0)/vals.length;
+        if(avg > bestAvg){ bestAvg = avg; bestK = k; }
+      });
+      if(bestK) kTime = bestK;
+    }
+  }
+
+  const kThrough = findKey(['throughput','mb_s','mbps','mb_s','throughput_mb','throughput_mbps','mb/s'], null);
+  const kSpeed = findKey(['speedup','speed_up','speed-up'], null);
+  const kEff = findKey(['efficiency','eff'], null);
+  const kAcc = findKey(['accuracy','acc'], null);
+  const kReads = findKey(['reads_per_s','reads','reads/s','reads_per_sec'], null);
+  const kTotalMB = findKey(['total_mb','totalmb','total_b','total','bytes','size_mb'], null);
+
+  // DEBUG: log detected keys so you can inspect mapping in browser console
+  console.info('Detected CSV keys mapping:', {kThreads,kTime,kThrough,kSpeed,kEff,kAcc,kReads,kTotalMB, allKeys: keys.slice(0,20)});
+
+  // normalize rows
+  const norm = rows.map(r => ({
+    threads: safeNum(r[kThreads]),
+    time_s: safeNum(r[kTime]),
+    throughput_MBps: kThrough ? safeNum(r[kThrough]) : NaN,
+    speedup: kSpeed ? safeNum(r[kSpeed]) : NaN,
+    efficiency: kEff ? safeNum(r[kEff]) : NaN,
+    accuracy: kAcc ? safeNum(r[kAcc]) : NaN,
+    reads_per_s: kReads ? safeNum(r[kReads]) : NaN,
+    total_MB: kTotalMB ? safeNum(r[kTotalMB]) : NaN,
+    raw: r
+  })).sort((a,b) => (isNaN(a.threads)?Infinity:a.threads) - (isNaN(b.threads)?Infinity:b.threads));
+
+  // if throughput missing, compute from total_MB/time_s when possible
+  const hasThroughput = norm.some(r => Number.isFinite(r.throughput_MBps));
+  if(!hasThroughput && norm.some(r => Number.isFinite(r.total_MB) && Number.isFinite(r.time_s) && r.time_s > 0)){
+    norm.forEach(r => {
+      if(Number.isFinite(r.total_MB) && Number.isFinite(r.time_s) && r.time_s > 0){
+        r.throughput_MBps = r.total_MB / r.time_s;
+        r.raw['throughput_mbps'] = String(r.throughput_MBps);
+      }
+    });
+  }
+
+  // prepare chart series
+  const labels = norm.map(r => String(Number.isFinite(r.threads) ? r.threads : 'X'));
+  const times = norm.map(r => r.time_s);
+  const thr = norm.map(r => r.throughput_MBps);
+  const spd = norm.map(r => r.speedup);
+  const acc = norm.map(r => r.accuracy);
+
+  // compute insights
+  let bestThroughput = {threads:null,value:-Infinity};
+  norm.forEach(r => { if(Number.isFinite(r.throughput_MBps) && r.throughput_MBps > bestThroughput.value) bestThroughput = {threads:r.threads, value:r.throughput_MBps}; });
+  let bestEff = {threads:null,value:-Infinity};
+  norm.forEach(r => { if(Number.isFinite(r.efficiency) && r.efficiency > bestEff.value) bestEff = {threads:r.threads, value:r.efficiency}; });
+
+  let saturation = null;
+  if(bestThroughput.threads !== null){
+    for(const r of norm){
+      if(Number.isFinite(r.throughput_MBps) && r.throughput_MBps >= 0.95 * bestThroughput.value){ saturation = r.threads; break; }
+    }
+  }
+
+  const totalMB = norm.length ? (norm[0].total_MB || norm.reduce((s,r)=>s + (Number.isFinite(r.total_MB) ? r.total_MB : 0), 0)) : 0;
+
+  // UI cards
+  cardsArea.innerHTML = `
+    <div class="card">
+      <div class="card-title">Dataset</div>
+      <div class="card-value">${fmt(totalMB,3)} MB</div>
+      <div class="card-sub">total bases processed (approx)</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Best throughput</div>
+      <div class="card-value">${bestThroughput.threads ?? '—'} threads</div>
+      <div class="card-sub">${bestThroughput.value>0 ? fmt(bestThroughput.value,3) + ' MB/s' : 'no throughput data'}</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Best efficiency</div>
+      <div class="card-value">${bestEff.threads ?? '—'}</div>
+      <div class="card-sub">${bestEff.value>0 ? fmt(bestEff.value,3) : 'no efficiency data'}</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Saturation</div>
+      <div class="card-value">${saturation ?? 'not detected'}</div>
+      <div class="card-sub">first threads reaching ≥95% peak throughput</div>
+    </div>
+  `;
+
+  // insights
+  let insightHtml = `<div class="insight-block"><h4>Data insights</h4><ul>`;
+  if(bestThroughput.value>0) insightHtml += `<li>Peak throughput ${fmt(bestThroughput.value,3)} MB/s at <strong>${bestThroughput.threads} threads</strong>.</li>`;
+  if(bestEff.value>0) insightHtml += `<li>Highest parallel efficiency ${fmt(bestEff.value,3)} at <strong>${bestEff.threads} threads</strong>.</li>`;
+  if(saturation) insightHtml += `<li>Throughput saturates near ${saturation} threads — adding threads beyond that shows diminishing returns.</li>`;
+  if(acc.some(v=>Number.isFinite(v))){
+    const avgAcc = acc.filter(Number.isFinite).reduce((a,b)=>a+b,0) / acc.filter(Number.isFinite).length;
+    insightHtml += `<li>Accuracy (avg): <strong>${fmt(avgAcc,3)}</strong>. Identical across runs indicates algorithm determinism (serial vs parallel produce same results).</li>`;
+  } else {
+    insightHtml += `<li>No accuracy column detected in CSV. Consider adding 'accuracy' to results for correctness metrics.</li>`;
+  }
+  insightHtml += `</ul></div>`;
+  insightArea.innerHTML = insightHtml;
+
+  // render table (pick present raw keys)
+  const rawKeys = Object.keys(norm[0].raw || {});
+  const available = rawKeys.slice(0, 12); // show up to first 12 raw columns
+  const headerRow = available.map(h => `<th>${h.replace(/_/g,' ')}</th>`).join('');
+  const bodyRows = norm.map(r => `<tr>${available.map(h => `<td>${fmt(safeNum(r.raw[h] ?? (r[h] ?? '')),3)}</td>`).join('')}</tr>`).join('');
+  tableWrap.innerHTML = `<table><thead><tr>${headerRow}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+
+  // draw charts
+  charts.forEach(c => { try{ c.destroy(); }catch(e){} });
+  charts = [];
+  charts.push(makeLine('chartTime', labels, times, 'Execution time (s)', { color:'#1f77b4', unit:'s', height:220 }));
+  charts.push(makeLine('chartThroughput', labels, thr, 'Throughput (MB/s)', { color:'#16a34a', unit:'MB/s', height:220 }));
+  charts.push(makeLine('chartSpeedup', labels, spd, 'Speedup', { color:'#f97316', height:220 }));
+  charts.push(makeLine('chartAccuracy', labels, acc, 'Accuracy', { color:'#ef4444', height:220 }));
+
+  // console mapping for debugging
+  console.debug('Final mapping: threads=', kThreads, 'time=', kTime);
+}
+
+/* ---------- File handlers ---------- */
+btnLoad.addEventListener('click', () => {
+  fetch('../results_sw.csv').then(r => { if(!r.ok) throw new Error('results_sw.csv not found at project root. Run experiment first.'); return r.text(); })
+    .then(txt => { analyzeAndRenderRows(parseCSV(txt)); currentCSVText = txt; })
+    .catch(err => { alert(err.message); });
+});
+
+fileInput.addEventListener('change', (ev) => {
+  const f = ev.target.files[0]; if(!f) return;
+  const reader = new FileReader();
+  reader.onload = e => { const txt = e.target.result; analyzeAndRenderRows(parseCSV(txt)); currentCSVText = txt; };
+  reader.readAsText(f);
+});
+
+btnDownload.addEventListener('click', () => {
+  if(!currentCSVText) return alert('No CSV loaded. Upload or load results_sw.csv first.');
+  const blob = new Blob([currentCSVText], { type:'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'results_sw_download.csv'; a.click(); URL.revokeObjectURL(a.href);
+});
+
+/* Auto-load if present */
+fetch('../results_sw.csv').then(r => r.ok && r.text()).then(t => { if(t) { analyzeAndRenderRows(parseCSV(t)); currentCSVText = t; } }).catch(()=>{});
+</script>
+</body>
+</html>
