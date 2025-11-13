@@ -12,5 +12,6 @@ Metrics reported:
 
 ## Usage
 ```bash
-python3 scripts/generate_reference_and_reads.py     # create data
-python3 scripts/run_sw_experiment.py --workers 1 2 4 8 16
+1. python3 scripts/generate_reference_and_reads.py     # create data
+2. python3 scripts/run_sw_experiment.py --workers 1 2 4 8 16
+3. py -m http.server
